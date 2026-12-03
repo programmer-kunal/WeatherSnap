@@ -137,5 +137,5 @@ adb install app/build/outputs/apk/debug/app-debug.apk
 
 ## Developer
 
-**Kunal (KAVTORS)**  
+**KAVTORS (KUNAL)**  
 Website: [https://kavtors.vercel.app/](https://kavtors.vercel.app/)
