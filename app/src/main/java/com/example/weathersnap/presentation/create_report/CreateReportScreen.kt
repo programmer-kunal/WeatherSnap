@@ -17,6 +17,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.Image
 import android.graphics.BitmapFactory
 import androidx.hilt.navigation.compose.hiltViewModel
+import com.example.weathersnap.ui.theme.ForestBlackBackground
+import com.example.weathersnap.ui.theme.ForestGreenContainer
+import com.example.weathersnap.ui.theme.LimeAccent
+import com.example.weathersnap.ui.theme.SageHelperText
 import java.util.Locale
 
 @Composable
@@ -121,9 +125,16 @@ fun CreateReportScreen(
                 .fillMaxWidth()
                 .height(50.dp),
             shape = RoundedCornerShape(12.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
+            colors = ButtonDefaults.buttonColors(
+                containerColor = LimeAccent,
+                contentColor = ForestBlackBackground
+            )
         ) {
-            Text("Capture Photo")
+            Text(
+                text = if (uiState.imagePath != null) "Retake Photo" else "Capture Photo",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold
+            )
         }
 
         Spacer(modifier = Modifier.height(20.dp))
@@ -171,10 +182,19 @@ fun CreateReportScreen(
                 .fillMaxWidth()
                 .height(56.dp),
             shape = RoundedCornerShape(12.dp),
-            enabled = uiState.imagePath != null && !uiState.isSaving
+            enabled = uiState.imagePath != null && !uiState.isSaving,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = LimeAccent,
+                contentColor = ForestBlackBackground,
+                disabledContainerColor = ForestGreenContainer,
+                disabledContentColor = SageHelperText
+            )
         ) {
             if (uiState.isSaving) {
-                CircularProgressIndicator(color = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(24.dp))
+                CircularProgressIndicator(
+                    color = ForestBlackBackground,
+                    modifier = Modifier.size(24.dp)
+                )
             } else {
                 Text("Publish Report", fontSize = 16.sp, fontWeight = FontWeight.Bold)
             }

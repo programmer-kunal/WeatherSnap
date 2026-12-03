@@ -25,7 +25,11 @@ import io.github.jan.supabase.realtime.RealtimeChannel
 import io.github.jan.supabase.realtime.channel
 import io.github.jan.supabase.realtime.postgresChangeFlow
 import io.github.jan.supabase.realtime.realtime
+import java.util.Calendar
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -33,6 +37,7 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 
 @Singleton
 class SupabaseCommunityReportRepositoryImpl @Inject constructor(
@@ -42,11 +47,19 @@ class SupabaseCommunityReportRepositoryImpl @Inject constructor(
     @param:ApplicationContext private val context: Context
 ) : CommunityReportRepository {
 
+    private val repositoryScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val purgeMutex = Mutex()
+    private var lastPurgeTimeMs: Long = 0L
+    private val PURGE_COOLDOWN_MS = 10 * 60 * 1000L // 10 minutes
+
     private suspend fun fetchCommunityReports(
         cityQuery: String?,
         cityId: Int?,
         currentUserId: String?
     ): List<CommunityReport> {
+        val cutoffIso = getRollingCutoffIsoString()
+        val cutoffEpochMs = getRollingCutoffEpochMs()
+
         val queryBuilder = supabase.from("community_reports").select {
             // 1. If filtering by a selected city, match on stable numeric city_id
             // and bridge any legacy reports where city_id was 0 but city_name matches
@@ -58,6 +71,7 @@ class SupabaseCommunityReportRepositoryImpl @Inject constructor(
                 if (!baseCity.isNullOrBlank() && !baseCity.equals("All", ignoreCase = true)) {
                     val safeBase = escapePostgrestFilterValue("%$baseCity%")
                     filter {
+                        gte("created_at", cutoffIso)
                         or {
                             eq("city_id", cityId)
                             and {
@@ -68,6 +82,7 @@ class SupabaseCommunityReportRepositoryImpl @Inject constructor(
                     }
                 } else {
                     filter {
+                        gte("created_at", cutoffIso)
                         eq("city_id", cityId)
                     }
                 }
@@ -76,6 +91,7 @@ class SupabaseCommunityReportRepositoryImpl @Inject constructor(
                 val numericCityId = clean.toIntOrNull()
                 if (numericCityId != null && numericCityId > 0) {
                     filter {
+                        gte("created_at", cutoffIso)
                         eq("city_id", numericCityId)
                     }
                 } else {
@@ -86,32 +102,45 @@ class SupabaseCommunityReportRepositoryImpl @Inject constructor(
                     val safeFull = escapePostgrestFilterValue("%$clean%")
 
                     filter {
+                        gte("created_at", cutoffIso)
                         or {
                             ilike("city_name", safeBase)
                             ilike("display_name", safeFull)
                         }
                     }
                 }
+            } else {
+                // 3. Global feed: retain only reports from Today and Yesterday (start of yesterday UTC)
+                filter {
+                    gte("created_at", cutoffIso)
+                }
             }
-            // 3. If empty filter or "All", no filter is added: global feed is queried
             order("created_at", Order.DESCENDING)
             limit(50)
         }
 
         val dtoList = queryBuilder.decodeList<CommunityReportDto>()
-        return dtoList.map { dto -> mapDtoToDomain(dto, currentUserId) }
+        return dtoList
+            .map { dto -> mapDtoToDomain(dto, currentUserId) }
+            .filter { it.timestamp >= cutoffEpochMs }
     }
 
     private suspend fun fetchMyReports(currentUserId: String): List<CommunityReport> {
+        val cutoffIso = getRollingCutoffIsoString()
+        val cutoffEpochMs = getRollingCutoffEpochMs()
+
         val dtoList = supabase.from("community_reports").select {
             filter {
                 eq("user_id", currentUserId)
+                gte("created_at", cutoffIso)
             }
             order("created_at", Order.DESCENDING)
             limit(50)
         }.decodeList<CommunityReportDto>()
 
-        return dtoList.map { dto -> mapDtoToDomain(dto, currentUserId) }
+        return dtoList
+            .map { dto -> mapDtoToDomain(dto, currentUserId) }
+            .filter { it.timestamp >= cutoffEpochMs }
     }
 
     @OptIn(FlowPreview::class)
@@ -121,6 +150,9 @@ class SupabaseCommunityReportRepositoryImpl @Inject constructor(
         } catch (_: Exception) {
             authManager.getCurrentUserId()
         }
+
+        // Trigger background rolling retention cleanup (rate-limited)
+        triggerBackgroundPurge(currentUserId)
 
         // Step 1: Initial database fetch
         try {
@@ -194,6 +226,9 @@ class SupabaseCommunityReportRepositoryImpl @Inject constructor(
     @OptIn(FlowPreview::class)
     override fun getMyReports(): Flow<List<CommunityReport>> = callbackFlow {
         val currentUserId = authManager.getOrCreateAuthenticatedUserId()
+
+        // Trigger background rolling retention cleanup (rate-limited)
+        triggerBackgroundPurge(currentUserId)
 
         try {
             val initial = fetchMyReports(currentUserId)
@@ -304,6 +339,7 @@ class SupabaseCommunityReportRepositoryImpl @Inject constructor(
                     imagePath = storagePath
                 )
                 supabase.from("community_reports").insert(dto)
+                triggerBackgroundPurge(userId)
                 Result.success(Unit)
             } catch (dbError: Exception) {
                 // Partial failure rollback: clean up uploaded image if DB insert failed
@@ -352,6 +388,93 @@ class SupabaseCommunityReportRepositoryImpl @Inject constructor(
         }
     }
 
+    private fun triggerBackgroundPurge(currentUserId: String?) {
+        if (currentUserId.isNullOrBlank()) return
+        repositoryScope.launch {
+            try {
+                purgeExpiredReportsIfNeeded(currentUserId)
+            } catch (e: Exception) {
+                logSanitizedError("SupabaseCommunityRepo", "Background purge failed", e)
+            }
+        }
+    }
+
+    suspend fun purgeExpiredReportsIfNeeded(currentUserId: String?) {
+        if (currentUserId.isNullOrBlank()) return
+        val now = System.currentTimeMillis()
+        if (now - lastPurgeTimeMs < PURGE_COOLDOWN_MS) return
+
+        if (!purgeMutex.tryLock()) return
+        try {
+            if (System.currentTimeMillis() - lastPurgeTimeMs < PURGE_COOLDOWN_MS) return
+            lastPurgeTimeMs = System.currentTimeMillis()
+
+            val cutoffIso = getRollingCutoffIsoString()
+            val cutoffEpochMs = getRollingCutoffEpochMs()
+
+            // 1. Fetch expired report records to find associated storage photo paths
+            val expiredReports = try {
+                supabase.from("community_reports").select {
+                    filter {
+                        lt("created_at", cutoffIso)
+                    }
+                    limit(100)
+                }.decodeList<CommunityReportDto>()
+            } catch (e: Exception) {
+                logSanitizedError("SupabaseCommunityRepo", "Error fetching expired reports for cleanup", e)
+                emptyList()
+            }
+
+            // 2. Delete expired photos from Supabase Storage via official Storage API
+            if (expiredReports.isNotEmpty()) {
+                val photoPaths = expiredReports.mapNotNull { dto ->
+                    dto.imagePath.takeIf { it.isNotBlank() }
+                }
+                if (photoPaths.isNotEmpty()) {
+                    photoPaths.chunked(50).forEach { batch ->
+                        try {
+                            supabase.storage.from("report-photos").delete(batch)
+                        } catch (e: Exception) {
+                            logSanitizedError("SupabaseCommunityRepo", "Error deleting expired storage photos", e)
+                        }
+                    }
+                }
+
+                // 3. Delete expired database rows
+                try {
+                    supabase.from("community_reports").delete {
+                        filter {
+                            lt("created_at", cutoffIso)
+                        }
+                    }
+                } catch (e: Exception) {
+                    logSanitizedError("SupabaseCommunityRepo", "Error deleting expired database records", e)
+                }
+            }
+
+            // 4. Clean up any orphaned expired files in the current user's personal storage folder
+            try {
+                val userFiles = supabase.storage.from("report-photos").list(currentUserId)
+                val expiredUserFiles = userFiles.filter { fileItem ->
+                    val fileCreatedMs = parseIsoTimestamp(fileItem.createdAt?.toString())
+                    fileCreatedMs < cutoffEpochMs
+                }.map { "$currentUserId/${it.name}" }
+
+                if (expiredUserFiles.isNotEmpty()) {
+                    expiredUserFiles.chunked(50).forEach { batch ->
+                        try {
+                            supabase.storage.from("report-photos").delete(batch)
+                        } catch (_: Exception) {}
+                    }
+                }
+            } catch (_: Exception) {
+                // Storage folder listing or delete is best-effort
+            }
+        } finally {
+            purgeMutex.unlock()
+        }
+    }
+
     private fun mapDtoToDomain(dto: CommunityReportDto, currentUserId: String?): CommunityReport {
         val isLocal = currentUserId != null && dto.userId == currentUserId
         val publicUrl = supabase.storage.from("report-photos").publicUrl(dto.imagePath)
@@ -381,7 +504,7 @@ class SupabaseCommunityReportRepositoryImpl @Inject constructor(
         )
     }
 
-    private fun parseIsoTimestamp(isoString: String?): Long {
+    internal fun parseIsoTimestamp(isoString: String?): Long {
         if (isoString.isNullOrBlank()) return System.currentTimeMillis()
         return try {
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
@@ -396,6 +519,33 @@ class SupabaseCommunityReportRepositoryImpl @Inject constructor(
             System.currentTimeMillis()
         }
     }
+}
+
+internal fun getRollingCutoffIsoString(nowEpochMs: Long = System.currentTimeMillis()): String {
+    val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
+        timeInMillis = nowEpochMs
+        add(Calendar.DAY_OF_YEAR, -1)
+        set(Calendar.HOUR_OF_DAY, 0)
+        set(Calendar.MINUTE, 0)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+    }
+    val sdf = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+        timeZone = TimeZone.getTimeZone("UTC")
+    }
+    return sdf.format(cal.time)
+}
+
+internal fun getRollingCutoffEpochMs(nowEpochMs: Long = System.currentTimeMillis()): Long {
+    val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
+        timeInMillis = nowEpochMs
+        add(Calendar.DAY_OF_YEAR, -1)
+        set(Calendar.HOUR_OF_DAY, 0)
+        set(Calendar.MINUTE, 0)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+    }
+    return cal.timeInMillis
 }
 
 class SafeCommunityReportsException(message: String) : Exception(message)

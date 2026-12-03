@@ -313,4 +313,92 @@ class CommunityReportTest {
         assertTrue(matchedFeed.any { it.id == "xiaomi-1" })
         assertFalse(matchedFeed.any { it.id == "jaipur-1" })
     }
+
+    @Test
+    fun rollingRetention_calculatesStartOfYesterdayUtcCorrectly() {
+        // Given Monday, Nov 16, 2026 at 11:42:00 UTC
+        // 2026-11-16T11:42:00Z in epoch ms: 1794829320000L
+        val testNowEpochMs = 1794829320000L
+
+        val cutoffIso = com.example.weathersnap.data.repository.getRollingCutoffIsoString(testNowEpochMs)
+        val cutoffEpochMs = com.example.weathersnap.data.repository.getRollingCutoffEpochMs(testNowEpochMs)
+
+        // Cutoff must be start of yesterday UTC: 2026-11-15T00:00:00Z
+        assertEquals("2026-11-15T00:00:00Z", cutoffIso)
+
+        // Verify epoch matches 2026-11-15 00:00:00.000 UTC
+        val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")).apply {
+            set(2026, java.util.Calendar.NOVEMBER, 15, 0, 0, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }
+        assertEquals(cal.timeInMillis, cutoffEpochMs)
+    }
+
+    @Test
+    fun rollingRetention_retainsTodayAndYesterday_andFiltersOlderReports() {
+        val testNowEpochMs = 1794829320000L // 2026-11-16T11:42:00Z
+        val cutoffEpochMs = com.example.weathersnap.data.repository.getRollingCutoffEpochMs(testNowEpochMs)
+
+        val oneHour = 3600 * 1000L
+        val oneDay = 24 * oneHour
+
+        val reports = listOf(
+            CommunityReport(
+                id = "today-report",
+                cityName = "Ghaziabad",
+                temperature = 24.0,
+                condition = "Clear",
+                humidity = 60,
+                windSpeed = 5.0,
+                pressure = 1000.0,
+                notes = "Report from today",
+                timestamp = testNowEpochMs - (2 * oneHour), // Today (2 hours ago)
+                isLocalUser = true
+            ),
+            CommunityReport(
+                id = "yesterday-report",
+                cityName = "Ghaziabad",
+                temperature = 23.5,
+                condition = "Clear",
+                humidity = 65,
+                windSpeed = 4.5,
+                pressure = 998.0,
+                notes = "Report from yesterday",
+                timestamp = testNowEpochMs - (20 * oneHour), // Yesterday afternoon
+                isLocalUser = false
+            ),
+            CommunityReport(
+                id = "two-days-ago-report",
+                cityName = "Ghaziabad",
+                temperature = 22.0,
+                condition = "Haze",
+                humidity = 70,
+                windSpeed = 3.0,
+                pressure = 995.0,
+                notes = "Report from 2 days ago",
+                timestamp = testNowEpochMs - (48 * oneHour), // 2 days ago (Nov 14)
+                isLocalUser = false
+            ),
+            CommunityReport(
+                id = "last-month-report",
+                cityName = "Ghaziabad",
+                temperature = 28.0,
+                condition = "Haze",
+                humidity = 60,
+                windSpeed = 4.0,
+                pressure = 990.0,
+                notes = "Report from last month (Oct 19)",
+                timestamp = testNowEpochMs - (28 * oneDay), // Oct 19
+                isLocalUser = false
+            )
+        )
+
+        val retainedReports = reports.filter { it.timestamp >= cutoffEpochMs }
+
+        assertEquals(2, retainedReports.size)
+        assertTrue(retainedReports.any { it.id == "today-report" })
+        assertTrue(retainedReports.any { it.id == "yesterday-report" })
+        assertFalse(retainedReports.any { it.id == "two-days-ago-report" })
+        assertFalse(retainedReports.any { it.id == "last-month-report" })
+    }
 }
